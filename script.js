@@ -154,13 +154,19 @@ document.addEventListener("DOMContentLoaded", () => {
         const offerPrice = formatPrice(product.offer_price);
 
         const buyLink = escapeHTML(
+          product.profit_link ||
+          product.profit_link ||
           product.profit_url ||
           product.product_url ||
           "#"
         );
 
-        const rating = product.rating
+        const rating = product.rating !== null && product.rating !== undefined && product.rating !== ""
           ? escapeHTML(product.rating)
+          : "";
+        const reviewCount = product.review_count ?? product.reviews_count;
+        const reviews = reviewCount !== null && reviewCount !== undefined && reviewCount !== ""
+          ? escapeHTML(reviewCount)
           : "";
 
         const discount = product.discount
@@ -197,7 +203,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
               ${rating ? `
                 <div class="product-rating">
-                  ⭐ ${rating}
+                  ⭐ ${rating}${reviews ? ` · ${reviews} Reviews` : ""}
                 </div>
               ` : ""}
 

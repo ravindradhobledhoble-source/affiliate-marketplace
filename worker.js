@@ -22,10 +22,10 @@ function parseCSV(text) {
   row.push(value.trim());
   if (row.some(cell => cell !== "")) rows.push(row);
   if (rows.length < 2) throw new Error("CSV में Header और कम से कम एक Product होना चाहिए");
-  const headers = rows[0].map(h => h.trim().toLowerCase());
+  const headers = rows[0].map(h => h.replace(/^\uFEFF/, "").trim().toLowerCase());
   return rows.slice(1).map(cells => {
     const item = {};
-    headers.forEach((header, index) => item[header] = cells[index] ?? "");
+    headers.forEach((header, index) => { if (header) item[header] = cells[index] ?? ""; });
     return item;
   });
 }
@@ -39,7 +39,8 @@ function cleanProduct(input) {
     price_text: ["price"],
     price_value: ["offer_price", "current_price"],
     original_price_value: ["mrp", "original_price"],
-    discount_text: ["discount"]
+    discount_text: ["discount"],
+    review_count: ["reviews_count"]
   };
   for (const [key, names] of Object.entries(aliases)) {
     if (p[key] === undefined || p[key] === "") {
@@ -48,11 +49,33 @@ function cleanProduct(input) {
       }
     }
   }
+
+  for (const key of Object.keys(p)) {
+    if (typeof p[key] === "string") p[key] = p[key].trim();
+  }
+
   p.product_name = String(p.product_name || "").trim();
   p.product_url = String(p.product_url || "").trim();
   p.profit_link = String(p.profit_link || "").trim();
+  p.image_url = String(p.image_url || "").trim();
+  p.category = String(p.category || "").trim();
+  p.affiliate_platform = String(p.affiliate_platform || p.platform || "").trim();
+  p.product_type = String(p.product_type || "Physical").trim();
+
   if (!p.product_name) throw new Error("Product Name जरूरी है");
-  if (!p.product_url) throw new Error("Product URL जरूरी है। Jiomart/Amazon/Flipkart का Original Product Link भरें।");
+  if (!p.profit_link) throw new Error("EarnKaro Profit Link जरूरी है");
+  if (!/^https?:\/\//i.test(p.profit_link)) throw new Error("Profit Link सही URL नहीं है");
+  if (!p.image_url || !/^https?:\/\//i.test(p.image_url)) throw new Error("सही Image URL जरूरी है");
+  if (!p.price_text && (p.price_value === undefined || p.price_value === null || p.price_value === "")) {
+    throw new Error("Price जरूरी है");
+  }
+  if (!p.category) throw new Error("Category जरूरी है");
+  if (!p.affiliate_platform) throw new Error("Product Platform जरूरी है");
+
+  // Existing D1 schema has product_url NOT NULL. When the original retailer
+  // URL is unavailable, store the affiliate URL there for compatibility.
+  if (!p.product_url) p.product_url = p.profit_link;
+
   for (const key of ["price_value", "original_price_value", "rating", "review_count", "reviews_count", "is_active"]) {
     if (p[key] !== undefined && p[key] !== "") {
       const n = Number(p[key]);
@@ -71,15 +94,18 @@ async function productTableColumns(db) {
 
 function toDatabaseRow(p, columns) {
   const row = {
+    product_uid: p.product_uid || p.product_id || null,
     product_name: p.product_name,
     brand: p.brand || null,
     category: p.category || null,
     subcategory: p.subcategory || null,
     product_type: p.product_type || "Physical",
     affiliate_platform: p.affiliate_platform || p.platform || null,
-    product_url: p.product_url,
-    profit_link: p.profit_link || null,
-    profit_url: p.profit_link || null,
+    sku: p.sku || null,
+    media_type: p.media_type || null,
+    product_url: p.product_url || p.profit_link,
+    profit_link: p.profit_link,
+    profit_url: p.profit_link,
     image_url: p.image_url || null,
     video_url: p.video_url || null,
     image_size: p.image_size || null,
@@ -92,8 +118,8 @@ function toDatabaseRow(p, columns) {
     mrp: p.original_price_value ?? null,
     discount: p.discount_text || null,
     rating: p.rating ?? null,
-    review_count: p.review_count ?? p.reviews_count ?? 0,
-    reviews_count: p.review_count ?? p.reviews_count ?? 0,
+    review_count: p.review_count ?? p.reviews_count ?? null,
+    reviews_count: p.review_count ?? p.reviews_count ?? null,
     is_active: p.is_active
   };
   return Object.fromEntries(Object.entries(row).filter(([key, value]) =>
@@ -101,28 +127,51 @@ function toDatabaseRow(p, columns) {
   ));
 }
 
-async function insertProduct(db, p, columns) {
-  const row = toDatabaseRow(p, columns);
-  if (!columns.has("product_url")) {
-    throw new Error("D1 products table में product_url column नहीं है। Schema जाँचें।");
+async function findExistingProduct(db, p, columns) {
+  const platform = p.affiliate_platform || null;
+  const checks = [];
+  if (p.product_uid && columns.has("product_uid")) checks.push(["product_uid", p.product_uid]);
+  if (p.profit_link && columns.has("profit_link")) checks.push(["profit_link", p.profit_link]);
+  if (p.profit_link && columns.has("profit_url")) checks.push(["profit_url", p.profit_link]);
+  if (p.product_url && columns.has("product_url")) checks.push(["product_url", p.product_url]);
+
+  for (const [column, value] of checks) {
+    let sql = `SELECT id FROM products WHERE ${column} = ?`;
+    const args = [value];
+    // Affiliate short links are unique identifiers; match across platform labels
+    // so old rows labelled EarnKaro can be updated rather than duplicated.
+    sql += " LIMIT 1";
+    const found = await db.prepare(sql).bind(...args).first();
+    if (found) return found;
   }
-  if (!row.product_url) throw new Error("Product URL जरूरी है।");
+  return null;
+}
+
+async function saveProduct(db, p, columns) {
+  const row = toDatabaseRow(p, columns);
+  if (!columns.has("product_url")) throw new Error("D1 में product_url कॉलम नहीं मिला");
+  if (!row.product_url) row.product_url = p.profit_link;
+  const existing = await findExistingProduct(db, p, columns);
+
+  if (existing) {
+    const updates = Object.entries(row).filter(([key, value]) =>
+      key !== "id" && value !== null && value !== "" && key !== "created_at"
+    );
+    if (columns.has("updated_at")) updates.push(["updated_at", new Date().toISOString()]);
+    if (updates.length) {
+      const setSql = updates.map(([key]) => `${key} = ?`).join(", ");
+      await db.prepare(`UPDATE products SET ${setSql} WHERE id = ?`)
+        .bind(...updates.map(([, value]) => value), existing.id).run();
+    }
+    return { id: existing.id, action: "updated" };
+  }
+
   const keys = Object.keys(row);
   const marks = keys.map(() => "?").join(", ");
   const result = await db.prepare(
     `INSERT INTO products (${keys.join(", ")}) VALUES (${marks})`
-  ).bind(...keys.map(k => row[k])).run();
-  return result.meta?.last_row_id;
-}
-
-async function findDuplicate(db, p) {
-  if (p.profit_link) {
-    const d = await db.prepare("SELECT id FROM products WHERE profit_link = ? OR profit_url = ? LIMIT 1")
-      .bind(p.profit_link, p.profit_link).first();
-    if (d) return d;
-  }
-  return db.prepare("SELECT id FROM products WHERE product_url = ? LIMIT 1")
-    .bind(p.product_url).first();
+  ).bind(...keys.map(key => row[key])).run();
+  return { id: result.meta?.last_row_id, action: "inserted" };
 }
 
 export default {
@@ -135,6 +184,7 @@ export default {
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Secret"
     };
     if (request.method === "OPTIONS") return new Response(null, { headers });
+
     try {
       if (!env.DB) return json({ success: false, error: "D1 binding DB missing" }, 500, headers);
 
@@ -175,44 +225,46 @@ export default {
 
       if (path === "/api/admin/products" && request.method === "POST") {
         const p = cleanProduct(await request.json());
-        const duplicate = await findDuplicate(env.DB, p);
-        if (duplicate) return json({
-          success: false, duplicate: true,
-          error: "यह Product URL या Affiliate Link पहले से मौजूद है",
-          existing_id: duplicate.id
-        }, 409, headers);
         const columns = await productTableColumns(env.DB);
-        const id = await insertProduct(env.DB, p, columns);
-        return json({ success: true, message: "Product सफलतापूर्वक Save हो गया", product_id: id }, 201, headers);
+        const saved = await saveProduct(env.DB, p, columns);
+        return json({
+          success: true, action: saved.action,
+          message: saved.action === "updated" ? "मौजूदा Product अपडेट हो गया" : "नया Product सेव हो गया",
+          product_id: saved.id
+        }, saved.action === "updated" ? 200 : 201, headers);
       }
 
       if (path === "/api/admin/import-csv" && request.method === "POST") {
         const csvText = await request.text();
-        if (!csvText || csvText.length > 5 * 1024 * 1024) {
-          return json({ success: false, error: "CSV खाली है या 5 MB से बड़ी है" }, 400, headers);
+        if (!csvText || csvText.length > 10 * 1024 * 1024) {
+          return json({ success: false, error: "CSV खाली है या 10 MB से बड़ी है" }, 400, headers);
         }
         const rows = parseCSV(csvText);
-        if (rows.length > 500) return json({ success: false, error: "एक बार में अधिकतम 500 Products Import कर सकते हैं" }, 400, headers);
+        if (rows.length > 1000) return json({ success: false, error: "एक बार में अधिकतम 1000 Products Import कर सकते हैं" }, 400, headers);
+
         const columns = await productTableColumns(env.DB);
-        const imported = [], duplicates = [], errors = [];
+        const imported = [], updated = [], errors = [];
         for (let i = 0; i < rows.length; i++) {
           try {
             const p = cleanProduct(rows[i]);
-            const duplicate = await findDuplicate(env.DB, p);
-            if (duplicate) {
-              duplicates.push({ row: i + 2, product: p.product_name, existing_id: duplicate.id });
-              continue;
-            }
-            const id = await insertProduct(env.DB, p, columns);
-            imported.push({ row: i + 2, product: p.product_name, id });
+            const saved = await saveProduct(env.DB, p, columns);
+            const item = { row: i + 2, product: p.product_name, id: saved.id };
+            if (saved.action === "updated") updated.push(item);
+            else imported.push(item);
           } catch (error) {
-            errors.push({ row: i + 2, error: error.message });
+            errors.push({ row: i + 2, product: rows[i].product_name || "", error: error.message });
           }
         }
         return json({
-          success: true, message: "CSV Import पूरा हुआ", total_rows: rows.length,
-          imported: imported.length, duplicates: duplicates.length, failed: errors.length,
-          imported_products: imported, duplicate_products: duplicates, errors
+          success: errors.length === 0,
+          message: "CSV Sync पूरी हुई",
+          total_rows: rows.length,
+          inserted: imported.length,
+          updated: updated.length,
+          failed: errors.length,
+          inserted_products: imported,
+          updated_products: updated,
+          errors
         }, 200, headers);
       }
 
