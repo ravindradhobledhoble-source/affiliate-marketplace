@@ -1,18 +1,25 @@
-dpgpstore Category–Subcategory Fix
+dpgpstore — Category / Subcategory Recovery ZIP
 
-Files:
-- worker.js: API filters category + subcategory, search includes category/subcategory, category lists are built from ALL active products.
-- index.html: category/subcategory chips load from dedicated APIs; subcategory click sends subcategory= (not search=).
-- wrangler.jsonc: existing deployment configuration copied from supplied project archive.
+इस ZIP में:
+1. worker.js
+2. index.html
 
-Deploy steps:
-1. Backup current Cloudflare project files.
-2. Replace worker.js and index.html with these files.
-3. Keep your existing D1 binding named DB and ADMIN_SECRET secret.
-4. Deploy to Production.
-5. Test /api/categories, /api/subcategories?category=Fashion and website filters.
+महत्वपूर्ण:
+- अपने मौजूदा wrangler.jsonc को इस ZIP से replace न करें।
+- मौजूदा Cloudflare D1 binding का नाम DB ही रहना चाहिए।
+- database_name और database_id को अपने मौजूदा wrangler.jsonc / Cloudflare binding से ही रखें।
+- इस ZIP में D1 data या schema delete/modify करने वाला SQL नहीं है।
+- यह ZIP Price Auto Sync नहीं जोड़ता।
 
-Important:
-- This ZIP does NOT add live price sync or scheduled product scraping.
-- It does NOT change existing product category/subcategory values in D1; it fixes how values are listed and filtered. Correct the CSV/data separately before importing.
-- Test on Preview first if available.
+GitHub पर:
+1. पहले repository की worker.js और index.html का backup रखें।
+2. इस ZIP से केवल worker.js और index.html को repository root में upload करके पुराने files replace करें।
+3. wrangler.jsonc, style.css, admin.html और बाकी files को न बदलें।
+4. Commit के बाद Cloudflare deployment complete होने दें।
+
+Deploy के बाद टेस्ट:
+- /api/categories
+- /api/subcategories?category=Fashion
+- /api/products?limit=5
+
+यदि /api/products पर फिर भी "D1_ERROR: Network connection lost" आए, तो यह सिर्फ Category UI की समस्या नहीं है। Cloudflare में Worker के Production Settings > Bindings में DB को सही D1 database से जोड़कर देखना होगा। इस error का कारण केवल HTML बदलने से ठीक नहीं होगा।
